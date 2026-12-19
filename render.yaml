@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: entor-studio
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 120 app:application
+    healthCheckPath: /health
+    envVars:
+      - key: RUNNER_MODE
+        value: judge0
+      - key: JUDGE0_URL
+        sync: false
+      - key: JUDGE0_API_KEY
+        sync: false
+      - key: JUDGE0_HOST
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: ENTOR_ACCESS_CODE
+        generateValue: true

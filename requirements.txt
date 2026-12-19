@@ -1,0 +1,2 @@
+# Only required for hosting; local python app.py uses the standard library.
+gunicorn>=23,<24
