@@ -118,7 +118,9 @@ def static_findings(lang, code, run):
     def add(i, s, severity='low', line=0): findings[i].append({'issue':s,'line':line,'severity':severity,'confidence':None,'fix':''})
     if run:
         if run.get('status') not in ('ok','unavailable'):
-            add(0, 'Last execution reported '+str(run.get('status'))+'. Inspect the console before changing the algorithm.', 'high')
+            p = parse_error(lang, run) if run.get('status') in ('compile_error','runtime_error') else None
+            detail = f" ({p['type']}{' on line '+str(p['line']) if p['line'] else ''})" if p and p['type'] else ''
+            add(0, 'Last execution reported '+str(run.get('status'))+detail+'. Inspect the console before changing the algorithm.', 'high', p['line'] if p else 0)
         elif run.get('test') is False: add(0,'The supplied test did not match expected output. Trace the input and compare formatting.', 'high')
         elif run.get('test') is True: add(0,'The supplied test passed; this does not establish correctness for other inputs.')
     if lang == 'python':
@@ -232,6 +234,25 @@ def rule_verdict(round1, debate):
 
 def log_ai_error(stage, name, e): print('AI agent error:', stage, name, type(e).__name__, getattr(e,'code','-'), flush=True)
 
+def ai_configured(): return bool(os.getenv('GEMINI_API_KEY') or os.getenv('OPENAI_API_KEY'))
+
+def ask_model(role, data, json_mode=False):
+    """One model call through Gemini if configured, else OpenAI. Returns the text reply."""
+    limit = 20000 if json_mode else 5000  # truncated JSON can never parse
+    gemini_key = os.getenv('GEMINI_API_KEY')
+    if gemini_key:
+        gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash-lite')
+        if not re.fullmatch(r'[a-zA-Z0-9_.-]+', gemini_model):
+            raise ValueError('Invalid Gemini model name')
+        payload = {'systemInstruction':{'parts':[{'text':role}]},'contents':[{'role':'user','parts':[{'text':json.dumps(data,ensure_ascii=False)}]}]}
+        if json_mode: payload['generationConfig'] = {'responseMimeType':'application/json'}
+        r = http_json('https://generativelanguage.googleapis.com/v1beta/models/'+gemini_model+':generateContent', payload, {'x-goog-api-key':gemini_key}, AI_TIMEOUT)
+        return ''.join(p.get('text','') for p in r['candidates'][0]['content']['parts'] if not p.get('thought')).strip()[:limit]
+    payload = {'model':os.getenv('OPENAI_MODEL','gpt-4o-mini'),'messages':[{'role':'system','content':role},{'role':'user','content':json.dumps(data,ensure_ascii=False)}]}
+    if json_mode: payload['response_format'] = {'type':'json_object'}
+    r = http_json('https://api.openai.com/v1/chat/completions', payload, {'Authorization':'Bearer '+os.getenv('OPENAI_API_KEY','')}, AI_TIMEOUT)
+    return r['choices'][0]['message']['content'].strip()[:limit]
+
 def ai_review(lang, code, run):
     static = static_findings(lang,code,run)
     max_line = code.count('\n')+1
@@ -239,26 +260,10 @@ def ai_review(lang, code, run):
     def pack(round1, debate, verdict, mode, summary):
         agents = [{'name':a['name'],'text':bullets(a['findings'],a['source']=='ai'),'source':a['source']} for a in round1]
         return {'agents':agents,'summary':summary,'mode':mode,'round1':round1,'debate':debate,'verdict':verdict}
-    gemini_key = os.getenv('GEMINI_API_KEY')
-    key = os.getenv('OPENAI_API_KEY')
-    if not (gemini_key or key):
+    if not ai_configured():
         round1 = [fallback(i) for i in range(3)]
         return pack(round1, [], rule_verdict(round1,[]), 'static', STATIC_SUMMARY)
-    model = os.getenv('OPENAI_MODEL','gpt-4o-mini')
-    def ask(role, data, json_mode=False):
-        limit = 20000 if json_mode else 5000  # truncated JSON can never parse
-        if gemini_key:
-            gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash-lite')
-            if not re.fullmatch(r'[a-zA-Z0-9_.-]+', gemini_model):
-                raise ValueError('Invalid Gemini model name')
-            payload = {'systemInstruction':{'parts':[{'text':role}]},'contents':[{'role':'user','parts':[{'text':json.dumps(data,ensure_ascii=False)}]}]}
-            if json_mode: payload['generationConfig'] = {'responseMimeType':'application/json'}
-            r = http_json('https://generativelanguage.googleapis.com/v1beta/models/'+gemini_model+':generateContent', payload, {'x-goog-api-key':gemini_key}, AI_TIMEOUT)
-            return ''.join(p.get('text','') for p in r['candidates'][0]['content']['parts'] if not p.get('thought')).strip()[:limit]
-        payload = {'model':model,'messages':[{'role':'system','content':role},{'role':'user','content':json.dumps(data,ensure_ascii=False)}]}
-        if json_mode: payload['response_format'] = {'type':'json_object'}
-        r = http_json('https://api.openai.com/v1/chat/completions', payload, {'Authorization':'Bearer '+key}, AI_TIMEOUT)
-        return r['choices'][0]['message']['content'].strip()[:limit]
+    ask = ask_model
     base = {'language':lang,'code':code,'last_run':run}
     def round1_worker(i):
         name, focus = AGENTS[i]
@@ -287,6 +292,146 @@ def ai_review(lang, code, run):
     complete = all(a['source']=='ai' for a in round1) and all(d['source']=='ai' for d in debate) and verdict['source']=='ai'
     return pack(round1, debate, verdict, 'ai' if complete else 'mixed', verdict['summary'] or MIXED_SUMMARY)
 
+# --- Explain my error: parse the failure, explain it with rules, optionally ask the Mentor once ---
+PY_FRAME = re.compile(r'File "([^"]*)", line (\d+)')
+PY_ERROR = re.compile(r'^([A-Za-z_][\w.]*(?:Error|Exception|Warning)|KeyboardInterrupt|SystemExit)(?::\s*(.*))?$')
+USER_PY_FILE = re.compile(r'(?:^|[\\/])(?:main|script)\.py$')  # local runner writes main.py, Judge0 uses script.py
+JAVA_COMPILE = re.compile(r'(?m)^(?:.*[\\/])?\w+\.java:(\d+): error: (.+)$')
+JAVA_THROWN = re.compile(r'Exception in thread "[^"]*" ([\w.$]+)(?::[ \t]*(.*))?')
+JAVA_FRAME = re.compile(r'\(Main\.java:(\d+)\)')
+
+def parse_error(lang, run):
+    """Error type, message and user-code line from a run's stderr, or None if nothing parses."""
+    err = str(run.get('stderr') or '')
+    if lang == 'python':
+        user = [int(n) for f, n in PY_FRAME.findall(err) if USER_PY_FILE.search(f)]
+        etype = msg = ''
+        for line in reversed(err.strip().splitlines()):
+            m = PY_ERROR.match(line.strip())
+            if m: etype, msg = m.group(1).rsplit('.',1)[-1], (m.group(2) or '').strip(); break
+        if not (etype or user): return None
+        return {'type':etype,'message':msg,'line':user[-1] if user else 0}  # last user frame is where it failed
+    m = JAVA_COMPILE.search(err)
+    if m: return {'type':'CompileError','message':m.group(2).strip(),'line':int(m.group(1))}
+    m = JAVA_THROWN.search(err)
+    if m:
+        f = JAVA_FRAME.search(err, m.end())  # first Main.java frame is the deepest one in user code
+        return {'type':m.group(1).rsplit('.',1)[-1],'message':(m.group(2) or '').strip(),'line':int(f.group(1)) if f else 0}
+    return None
+
+# Each rule: (what happened, why, hint, concept). Hints nudge; they never hand over the corrected code.
+STDIN_WHY = 'Entor sends all of standard input before the program starts, so it cannot wait for more. Reading more than you supplied hits the end.'
+INDEX_RULE = ('The code used a position past the end of a list, array or string', 'Positions start at 0, so the last item of something with n items is at n - 1. A loop that runs one step too far often causes this.', 'What is the length at that line, and which index is used? Try the smallest input by hand.', 'Indexing')
+RECURSION_RULE = ('A function kept calling itself and never stopped', 'Each call waits for the next, so without a reachable base case the calls pile up until the limit.', 'What is the base case, and does every call move closer to it?', 'Recursion')
+DIVZERO_RULE = ('The code divided by zero', 'Some input makes the divisor 0, for example an empty list when computing an average.', 'Which input makes the divisor zero? Decide what the program should print in that case.', 'Edge cases')
+PARSE_RULE = ('int() was given text that is not a whole number', 'int() fails on text like "abc", "3.5" or an empty string. A whole line with several numbers, like "1 4 2 8", fails too.', 'Print the exact text before converting it. Is it one number, or a line you need to split first?', 'Parsing input')
+PY_MESSAGE_RULES = [
+    (('ValueError','invalid literal for int()'), PARSE_RULE),
+    (('ValueError','could not convert string to float'), ('float() was given text that is not a number', 'float() fails on text like "abc", an empty string, or a line holding several numbers.', 'Print the exact text before converting it. Does it need splitting first?', 'Parsing input')),
+    (('ValueError','values to unpack'), ('The number of values does not match the number of variables', 'Unpacking like a, b = ... needs exactly as many values as names. Input with a different number of items causes this.', 'How many items does the right-hand side hold for this input?', 'Unpacking')),
+]
+PY_RULES = {
+    'EOFError': ('input() asked for another line, but standard input had run out', STDIN_WHY, 'Count how many times input() runs. Does the Standard input box have that many lines?', 'Reading input'),
+    'IndexError': INDEX_RULE,
+    'KeyError': ('A dictionary was asked for a key it does not contain', 'd[key] fails when the key was never added, or differs in spelling or type, like "1" versus 1.', 'Print the dictionary just before that line. Should you check with `in`, or use .get() with a default?', 'Dictionaries'),
+    'NameError': ('The code used a name Python does not know', 'The name is misspelled, capitalized differently, or used before the line that defines it runs.', 'Compare the name with where it is assigned. Is that assignment reached before this line?', 'Variables and scope'),
+    'UnboundLocalError': ('A variable was read inside a function before it got a value there', 'Assigning to a name anywhere in a function makes it local to the whole function, even above the assignment.', 'Where is this variable assigned in the function? Should it be a parameter instead?', 'Variables and scope'),
+    'TypeError': ('An operation got a value of the wrong type', 'For example adding a number to a string, indexing None, or calling a function with the wrong number of arguments.', 'Which types does the message name? Trace where each of those values came from.', 'Types'),
+    'ValueError': ('A function got a value of the right type but with content it cannot use', 'The value has the expected type but the wrong content, such as text that is not a number.', 'Print the exact value right before that line. Is it what you expected?', 'Validating values'),
+    'ZeroDivisionError': DIVZERO_RULE,
+    'AttributeError': ('A value does not have the method or attribute the code used', 'Often the value is None or a different type than expected, or the name is misspelled.', 'Print type() of the value on that line. Is it the type you meant?', 'Types'),
+    'RecursionError': RECURSION_RULE,
+    'IndentationError': ('The indentation does not line up', 'Python groups code by indentation, so a block must be indented consistently, and a line ending in : needs an indented block after it.', 'Use four spaces per level. Check the reported line and the line above it.', 'Code blocks'),
+    'TabError': ('Tabs and spaces are mixed in the indentation', 'Python cannot tell how deep a line is when tabs and spaces are mixed.', 'Re-indent the block with spaces only. The editor inserts four spaces for Tab.', 'Code blocks'),
+    'SyntaxError': ('Python could not read the code, so nothing ran', 'A missing colon, an unclosed bracket or quote, or a stray character stops parsing. The real mistake is often at the end of the line before.', 'Look at the end of the reported line and the one above for a missing : ) ] or quote.', 'Syntax'),
+    'ModuleNotFoundError': ('The program imports a module that is not available', 'Entor runs Python with the standard library only. Third-party packages are not installed.', 'Is this module part of the standard library? Can you solve the task without it?', 'Imports'),
+}
+JAVA_RULES = {
+    'NoSuchElementException': ('Scanner asked for more input than standard input had', STDIN_WHY, 'Count the next...() calls. Does the Standard input box hold that many values, or should you loop with hasNext()?', 'Reading input'),
+    'InputMismatchException': ('Scanner expected a number but read something else', 'nextInt() and nextDouble() fail when the next token is text, or a different kind of number such as 3.5 for nextInt().', 'Compare each next...() call with the matching value in Standard input.', 'Reading input'),
+    'ArrayIndexOutOfBoundsException': INDEX_RULE, 'StringIndexOutOfBoundsException': INDEX_RULE, 'IndexOutOfBoundsException': INDEX_RULE,
+    'NullPointerException': ('The code used an object that is null', 'A variable that should refer to an object was never given one, so calling a method on it fails.', 'Which variable on that line could be null? Where should it have been created?', 'Objects and null'),
+    'ArithmeticException': DIVZERO_RULE,
+    'NumberFormatException': ('A string could not be converted to a number', 'Integer.parseInt and similar methods fail on text like "abc", "3.5", an empty string, or surrounding spaces.', 'Print the exact string before parsing it. Does it need trim() or splitting first?', 'Parsing input'),
+    'StackOverflowError': RECURSION_RULE,
+    'OutOfMemoryError': ('The program used more memory than allowed', 'Usually a list or string that keeps growing inside a loop that never ends.', 'Which collection grows inside a loop? Does that loop stop?', 'Memory'),
+    'ClassCastException': ('An object was cast to a type it is not', 'A cast only works when the object really is that type underneath.', 'What is the actual type of the object on that line?', 'Types'),
+}
+JAVA_COMPILE_RULES = [  # matched by substring of the javac message
+    ("';' expected", ('A statement is missing its semicolon', 'Every Java statement ends with ;. javac reports where it noticed, which is often the end of the previous line.', 'Check the end of the reported line and the line above it.', 'Syntax')),
+    ('cannot find symbol', ('javac found a name it does not know', 'The name is misspelled or capitalized differently, declared in another scope, or needs an import such as java.util.Scanner.', 'Where is this name declared? Is that declaration visible from this line?', 'Variables and scope')),
+    ('incompatible types', ('A value of one type was used where another is required', 'For example assigning a double to an int, or a String to a number variable.', 'Which two types does the message name? Does the value need a conversion such as Integer.parseInt or a cast?', 'Types')),
+    ('missing return statement', ('Some path through a method ends without returning a value', 'Java checks that every way through a non-void method returns something.', 'Follow every if and else branch. Does each one end with a return?', 'Control flow')),
+    ('might not have been initialized', ('A variable may be read before it has a value', 'Java requires a local variable to be assigned on every path before it is used.', 'Give the variable a starting value where you declare it, or check that each branch assigns it.', 'Variables and scope')),
+    ('reached end of file while parsing', ('A closing brace is missing', 'Every { needs a matching }. The file ended while a class or method was still open.', 'Count the opening and closing braces. Which block is never closed?', 'Syntax')),
+    ('unclosed string literal', ('A string is missing its closing quote', 'A string must open and close on the same line.', 'Find the " that starts the string on the reported line. Where should it end?', 'Syntax')),
+    ('class, interface, enum, or record expected', ('There is code outside the class', 'Usually an extra closing brace ends the class early, so the code after it has nowhere to belong.', 'Look for an extra } just above the reported line.', 'Syntax')),
+    ('not a statement', ('javac found an expression that does nothing on its own', 'A value or comparison on its own line is not a statement, often from a typo such as == where = was meant.', 'What should this line do: assign, call or print?', 'Syntax')),
+]
+JAVA_COMPILE_DEFAULT = ('javac could not compile the program, so nothing ran', 'The compiler found a problem in the source before running it.', 'Read the message for the reported line. The cause is often on that line or the one above.', 'Syntax')
+TIMEOUT_RULE = ('The program did not finish within the time limit', 'Usually a loop whose condition never becomes false, a program waiting for input that never comes, or an approach too slow for the input size.', 'Which loop could run forever? Check that its variable changes on every pass toward the exit condition.', 'Loops')
+
+def error_rule(lang, status, etype, msg):
+    if lang == 'java' and status == 'compile_error':
+        return next((r for k, r in JAVA_COMPILE_RULES if k in msg), JAVA_COMPILE_DEFAULT)
+    if lang == 'python':
+        for (t, k), r in PY_MESSAGE_RULES:
+            if etype == t and k in msg: return r
+        if etype in PY_RULES: return PY_RULES[etype]
+    elif etype in JAVA_RULES: return JAVA_RULES[etype]
+    return (f'The program stopped with {etype or "an error"}', 'The program raised this error while running.', 'Read the last line of the error message, then look at the reported line.', 'Errors')
+
+def output_rule(stdout, expected):
+    """Why output that ran fine still failed the expected-output check."""
+    norm = lambda t: t.replace('\r\n','\n').rstrip()
+    a, e = norm(stdout), norm(expected)
+    if not a: return ('The program printed nothing', 'The expected output has text, but nothing reached the console.', 'Is the print inside a function that is never called, or behind a condition that is false?', 'Output')
+    if a.split() == e.split(): return ('The output has the right values but different spacing or line breaks', 'The check is exact apart from trailing whitespace, so spaces between values and line breaks matter.', 'Compare where spaces and line breaks fall in both outputs. Is print adding one you did not expect?', 'Output format')
+    if a.lower() == e.lower(): return ('The output has the right text but different capitalization', 'The check compares letters exactly, so "Yes" and "yes" differ.', 'Which words differ only in case?', 'Output format')
+    aw, ew = a.split(), e.split()
+    try:
+        if len(aw) == len(ew) and all(float(x) == float(y) for x, y in zip(aw, ew)):
+            return ('The numbers are right, but formatted differently', 'For example 15.0 instead of 15, or a different number of decimals.', 'Should this value be an int, or rounded or formatted before printing?', 'Number formatting')
+    except ValueError: pass
+    al, el = a.split('\n'), e.split('\n')
+    diff = next(((i, x, y) for i, (x, y) in enumerate(zip(al, el), 1) if x != y), None)
+    why, hint = 'The program ran without errors, so its logic gives a different result for this input.', 'Work through this input by hand and compare each step with what the code does. Where do they first disagree?'
+    if diff: return (f'Output differs from line {diff[0]}: expected "{clip(diff[2],60)}", got "{clip(diff[1],60)}"', why, hint, 'Tracing')
+    count = lambda n: f'{n} line' + ('' if n == 1 else 's')
+    return (f'The program printed {count(len(al))}, but {count(len(el))} were expected', why, 'Which lines are missing or extra? Check the loop that prints them.', 'Tracing')
+
+def rule_explanation(lang, run, expected):
+    status = run.get('status')
+    parsed = (parse_error(lang, run) if status in ('compile_error','runtime_error') else None) or {}
+    if status == 'timeout': kind, rule = 'timeout', TIMEOUT_RULE
+    elif status in ('compile_error','runtime_error'): kind, rule = status, error_rule(lang, status, parsed.get('type',''), parsed.get('message',''))
+    elif status == 'ok' and run.get('test') is False and isinstance(expected, str): kind, rule = 'wrong_output', output_rule(str(run.get('stdout') or ''), expected)
+    else: return None
+    what, why, hint, concept = rule
+    return {'kind':kind,'error':parsed.get('type',''),'message':clip(parsed.get('message'),300),'line':parsed.get('line',0),'what':what,'why':why,'hint':hint,'concept':concept,'source':'rules'}
+
+EXPLAIN_ROLE = ('You are Entor Mentor explaining one failed program run to a learner. Input: language, code (lines numbered from 1), run (status, stdout, stderr, test), expected output if any, and parsed: a rule-based reading of the failure. '
+    'Return JSON only, in exactly this shape: {"what":"","line":0,"why":"","hint":"","concept":""}. what: what happened, one plain sentence. line: the 1-based line in the code the learner should look at, or 0. '
+    'why: the cause in this specific code, under 50 words. hint: a question or nudge that leads toward the fix; never write corrected code or a full solution. concept: the programming idea involved, 1 to 4 words. '+UNTRUSTED)
+
+def explain_error(lang, code, run, expected):
+    """Rule-based explanation, rewritten for this code by one AI call when a key is configured."""
+    rules = rule_explanation(lang, run, expected)
+    if not rules: return None
+    max_line = code.count('\n')+1
+    if rules['line'] > max_line: rules['line'] = 0
+    if not ai_configured(): return rules
+    try:
+        raw = parse_json(ask_model(EXPLAIN_ROLE, {'language':lang,'code':code,'run':run,'expected':expected,'parsed':rules}, True))
+        what = clip(raw.get('what'),300)
+        if not what: raise ValueError('Empty explanation')
+        try: line = int(raw.get('line') or 0)
+        except (TypeError, ValueError): line = 0
+        return {**rules,'what':what,'why':clip(raw.get('why'),500) or rules['why'],'hint':clip(raw.get('hint'),400) or rules['hint'],
+                'concept':clip(raw.get('concept'),40) or rules['concept'],'line':line if 0 < line <= max_line else rules['line'],'source':'ai'}
+    except Exception as e:
+        log_ai_error('explain', 'Mentor', e); return rules
+
 def respond(start, status, body, content_type='application/json; charset=utf-8'):
     raw = json.dumps(body,ensure_ascii=False).encode() if not isinstance(body,bytes) else body
     start(status,[('Content-Type',content_type),('Content-Length',str(len(raw))),('Cache-Control','no-store'),('X-Content-Type-Options','nosniff'),('Referrer-Policy','no-referrer'),('X-Frame-Options','DENY'),('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")]); return [raw]
@@ -299,7 +444,7 @@ def application(env,start):
     if method=='GET' and path=='/api/status':
         return respond(start,'200 OK',{'runner':mode(),'java':bool(shutil.which('javac') and shutil.which('java')) if mode()=='local' else None,'ai':bool(os.getenv('GEMINI_API_KEY') or os.getenv('OPENAI_API_KEY')),'protected':bool(os.getenv('ENTOR_ACCESS_CODE')),'remote_configured':bool(os.getenv('JUDGE0_URL'))})
     if method=='GET' and path=='/health': return respond(start,'200 OK',{'ok':True})
-    if method!='POST' or path not in ('/api/run','/api/review'): return respond(start,'404 Not Found',{'error':'Not found'})
+    if method!='POST' or path not in ('/api/run','/api/review','/api/explain'): return respond(start,'404 Not Found',{'error':'Not found'})
     access = os.getenv('ENTOR_ACCESS_CODE','')
     if access and not hmac.compare_digest(access.encode(),env.get('HTTP_X_ENTOR_CODE','').encode()): return respond(start,'401 Unauthorized',{'error':'Enter the correct project access code.'})
     if mode()=='local' and env.get('REMOTE_ADDR') not in ('127.0.0.1','::1'):
@@ -315,6 +460,11 @@ def application(env,start):
             stdin, expected = d.get('stdin',''),d.get('expected')
             if not isinstance(stdin,str) or len(stdin)>12000 or (expected is not None and (not isinstance(expected,str) or len(expected)>12000)): raise ValueError()
             r=run_code(lang,code,stdin,expected)
+        elif path=='/api/explain':
+            run, expected = d.get('run'), d.get('expected')
+            if not isinstance(run,dict) or (expected is not None and (not isinstance(expected,str) or len(expected)>12000)): raise ValueError()
+            run={'status':clip(run.get('status'),40),'stdout':str(run.get('stdout') or '')[:MAX_OUTPUT],'stderr':str(run.get('stderr') or '')[:MAX_OUTPUT],'test':run.get('test') if isinstance(run.get('test'),bool) else None}
+            r={'explanation':explain_error(lang,code,run,expected)}
         else:
             run=d.get('last_run'); run=run if isinstance(run,dict) else None
             r=ai_review(lang,code,run)

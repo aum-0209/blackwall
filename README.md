@@ -31,6 +31,17 @@ The sample calculates 15 from `1 4 2 8`. Run it in Python, switch to Java, and r
 
 **Security:** local mode directly executes trusted code with your user permissions. It is NOT a sandbox. Never run code you do not trust, expose the local server using tunnels/port forwarding, or deploy local mode publicly. The localhost launcher is deliberately bound to 127.0.0.1. The hosted WSGI entrypoint disables local mode even if it is mistakenly selected.
 
+### Explain my error
+
+When a run fails to compile, crashes, times out, or prints something other than the expected output, an **Explain error** button appears under the console. Clicking it shows:
+
+- what happened, in plain words
+- the line to look at, marked in the editor gutter and shown as a tag like `L8`
+- why it happened in this code
+- a hint toward the fix; it nudges you rather than writing the corrected code
+
+Without an API key, the explanation comes from built-in rules, not AI. They read Python tracebacks, `javac` errors and Java exceptions, and cover common cases such as `EOFError` (the program read more input than the Standard input box holds), `ValueError` from `int()`, `IndexError`, `NullPointerException`, `NoSuchElementException` from `Scanner`, a missing `;` and `cannot find symbol`. They also explain timeouts, and output that differs only in spacing, capitalization or number format (`15.0` instead of `15`). With an API key, one AI request rewrites the explanation for your specific code, and the rules are used if that request fails. Nothing is sent until you click the button.
+
 ## 2. Optional: enable actual AI agents
 
 Create an API key in an OpenAI API account: https://platform.openai.com/api-keys . API billing is separate from a ChatGPT subscription. Copy the example settings:
@@ -39,7 +50,7 @@ Create an API key in an OpenAI API account: https://platform.openai.com/api-keys
 Copy-Item .env.example .env
 ```
 
-Open `.env` in VS Code and fill `OPENAI_API_KEY` with your key, keeping `RUNNER_MODE=local`. Restart Entor. The interface should show AI reviews configured. Each review can make up to four paid requests (three specialist reviews, one synthesis). The default model is configurable in `OPENAI_MODEL`; use a model available to your API account. Failed AI requests fall back to marked rule-based feedback. Source code and last-run data are sent to OpenAI when AI is configured; do not submit confidential code unless authorized. Never commit `.env` or expose API keys in frontend files.
+Open `.env` in VS Code and fill `OPENAI_API_KEY` with your key, keeping `RUNNER_MODE=local`. Restart Entor. The interface should show AI reviews configured. Each review can make up to four paid requests (three specialist reviews, one synthesis). Each **Explain error** click makes one. The default model is configurable in `OPENAI_MODEL`; use a model available to your API account. Failed AI requests fall back to marked rule-based feedback. Source code and last-run data are sent to OpenAI when AI is configured; do not submit confidential code unless authorized. Never commit `.env` or expose API keys in frontend files.
 
 ## 3. Deploy via GitHub + Render
 
@@ -112,6 +123,7 @@ python -m unittest discover -s tests -v
 ## 5. What is and isn't implemented
 
 - Real local Python/Java execution, compile/runtime diagnostics, timeout, one configurable expected-output test, editor drafts saved in browser local storage, and responsive UI.
+- Explain error for failed runs: rule-based parsing of Python tracebacks, `javac` errors and Java exceptions, plus wrong-output checks, with an optional single AI explanation.
 - Independent AI roles and synthesis if an API key is configured; otherwise limited static checks. The role design is not yet a multi-turn debate protocol.
 - No sign-up, database, progress dashboard, multiple saved test cases, syntax highlighting, interactive debugger, or autonomous code changes. These are good next milestones for a college project.
 - Remote execution and AI require external accounts and were not live-tested in the offline build environment. Deployment configuration is provided; no public deployment has been created.

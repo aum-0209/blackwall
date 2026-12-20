@@ -68,6 +68,48 @@ class EntorTests(unittest.TestCase):
     def test_remote_mock(self):
         with patch.dict(os.environ,{'RUNNER_MODE':'judge0','JUDGE0_URL':'https://example.invalid'}),patch.object(app.time,'sleep'),patch.object(app,'http_json',side_effect=[{'token':'abc-123'},{'status':{'id':3},'stdout':app.b64('15\n'),'time':'0.02'}]):
             self.assertTrue(self.run_api('python','print(15)',expected='15')['test'])
+    def explain(self, run, code='x = 1\nprint(x)', lang='python', expected=None):
+        s,b=self.call('/api/explain',{'language':lang,'code':code,'run':run,'expected':expected});self.assertEqual(s,'200 OK');return json.loads(b)['explanation']
+    def test_parse_python_errors(self):
+        tb='Traceback (most recent call last):\n  File "C:\\tmp\\entor-x\\main.py", line 8, in <module>\n    nums = list(map(int, input().split()))\nEOFError: EOF when reading a line'
+        self.assertEqual(app.parse_error('python',{'stderr':tb}),{'type':'EOFError','message':'EOF when reading a line','line':8})
+        syn='  File "/box/script.py", line 3\n    def f(\n         ^\nSyntaxError: \'(\' was never closed'
+        p=app.parse_error('python',{'stderr':syn});self.assertEqual((p['type'],p['line']),('SyntaxError',3))
+        lib='Traceback (most recent call last):\n  File "/t/main.py", line 2, in <module>\n    json.loads("x")\n  File "/usr/lib/python3.11/json/__init__.py", line 346, in loads\njson.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)'
+        p=app.parse_error('python',{'stderr':lib});self.assertEqual((p['type'],p['line']),('JSONDecodeError',2))
+        self.assertIsNone(app.parse_error('python',{'stderr':''}))
+    def test_parse_java_errors(self):
+        self.assertEqual(app.parse_error('java',{'stderr':"Main.java:5: error: ';' expected\n        int x = 1\n                 ^\n1 error"}),{'type':'CompileError','message':"';' expected",'line':5})
+        rt='Exception in thread "main" java.util.NoSuchElementException\n\tat java.base/java.util.Scanner.throwFor(Scanner.java:937)\n\tat java.base/java.util.Scanner.nextInt(Scanner.java:2258)\n\tat Main.main(Main.java:7)'
+        self.assertEqual(app.parse_error('java',{'stderr':rt}),{'type':'NoSuchElementException','message':'','line':7})
+        self.assertIsNone(app.parse_error('java',{'stderr':''}))
+    def test_explain_rules_endpoint(self):
+        x=self.explain({'status':'runtime_error','stdout':'','stderr':'Traceback (most recent call last):\n  File "/t/main.py", line 1, in <module>\nValueError: invalid literal for int() with base 10: \'1 4\''},code='print(int(input()))')
+        self.assertEqual((x['kind'],x['error'],x['line'],x['source']),('runtime_error','ValueError',1,'rules'));self.assertIn('whole number',x['what'])
+        self.assertIn('missing its semicolon',self.explain({'status':'compile_error','stderr':"Main.java:1: error: ';' expected"},code='class Main{}',lang='java')['what'])
+        self.assertEqual(self.explain({'status':'timeout','stderr':'Execution exceeded 5 seconds.'})['kind'],'timeout')
+        self.assertIn('spacing',self.explain({'status':'ok','stdout':'1  2\n','test':False},expected='1 2')['what'])
+        self.assertIn('formatted',self.explain({'status':'ok','stdout':'15.0\n','test':False},expected='15')['what'])
+        self.assertIn('line 2',self.explain({'status':'ok','stdout':'a\nb\n','test':False},expected='a\nc')['what'])
+        self.assertIn('printed nothing',self.explain({'status':'ok','stdout':'','test':False},expected='15')['what'])
+        self.assertIsNone(self.explain({'status':'ok','stdout':'1','test':True},expected='1'))
+        self.assertTrue(self.call('/api/explain',{'language':'python','code':'x','run':'nope'})[0].startswith('400'))
+    def test_explain_real_python_run(self):
+        code='x = int(input())\nprint(x)';r=self.run_api('python',code)
+        x=self.explain({k:r[k] for k in ('status','stdout','stderr','test')},code=code)
+        self.assertEqual((x['error'],x['line']),('EOFError',1))
+        s,b=self.call('/api/review',{'language':'python','code':code,'last_run':r});f=json.loads(b)['round1'][0]['findings'][0]
+        self.assertEqual(f['line'],1);self.assertIn('EOFError on line 1',f['issue'])
+    def test_explain_ai_and_fallback(self):
+        run={'status':'runtime_error','stderr':'Traceback (most recent call last):\n  File "/t/main.py", line 2, in <module>\nZeroDivisionError: division by zero'}
+        def good(url,payload=None,headers=None,timeout=15):
+            self.assertIn('Entor Mentor explaining',payload['systemInstruction']['parts'][0]['text'])
+            return {'candidates':[{'content':{'parts':[{'text':json.dumps({'what':'Dividing by len(n) fails when n is empty','line':99,'why':'No numbers were given','hint':'What should an empty list print?','concept':'Edge cases'})}]}}]}
+        with patch.dict(os.environ,{'GEMINI_API_KEY':'k'}),patch.object(app,'http_json',side_effect=good): x=self.explain(run,code='n=[]\nprint(1/len(n))')
+        self.assertEqual((x['source'],x['line'],x['error']),('ai',2,'ZeroDivisionError'));self.assertIn('empty',x['what'])
+        bad=lambda *a,**k:{'candidates':[{'content':{'parts':[{'text':'not json'}]}}]}
+        with patch.dict(os.environ,{'GEMINI_API_KEY':'k'}),patch.object(app,'http_json',side_effect=bad): x=self.explain(run,code='n=[]\nprint(1/len(n))')
+        self.assertEqual(x['source'],'rules');self.assertIn('zero',x['what'])
     def test_http_assets(self):
         self.assertIn(b'Entor Studio',self.call('/')[1]);self.assertTrue(self.call('/style.css')[0].startswith('200'));self.assertTrue(self.call('/app.js')[0].startswith('200'))
 

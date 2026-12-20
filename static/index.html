@@ -5,9 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#121211">
 <title>Entor Studio</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&family=Geist+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
@@ -81,6 +78,13 @@
       <div class="output-head"><strong>Console</strong><span id="runStatus" class="status">Not run</span></div>
       <pre id="output" class="output" aria-live="polite">Output appears here after a run</pre>
       <div id="testResult" class="test-result" hidden></div>
+      <div id="explainRow" class="explain-row" hidden>
+        <button id="explain" class="ghost">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
+          <span class="label">Explain error</span>
+        </button>
+      </div>
+      <div id="explanation" class="explanation" aria-live="polite" hidden></div>
       <div class="console-foot" id="runnerNote">Checking execution environment…</div>
     </section>
   </div>
