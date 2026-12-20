@@ -35,12 +35,30 @@ The sample calculates 15 from `1 4 2 8`. Run it in Python, switch to Java, and r
 
 When a run fails to compile, crashes, times out, or prints something other than the expected output, an **Explain error** button appears under the console. Clicking it shows:
 
-- what happened, in plain words
+- the error type and what happened, in plain words
 - the line to look at, marked in the editor gutter and shown as a tag like `L8`
 - why it happened in this code
 - a hint toward the fix; it nudges you rather than writing the corrected code
+- the programming concept involved, such as `Reading input` or `Indexing`
+- whether the explanation came from `Rules` or `AI`
+
+The button is hidden again when you edit the code or the expected output, because the explanation no longer matches what you are looking at. Run the program again to get a fresh one.
 
 Without an API key, the explanation comes from built-in rules, not AI. They read Python tracebacks, `javac` errors and Java exceptions, and cover common cases such as `EOFError` (the program read more input than the Standard input box holds), `ValueError` from `int()`, `IndexError`, `NullPointerException`, `NoSuchElementException` from `Scanner`, a missing `;` and `cannot find symbol`. They also explain timeouts, and output that differs only in spacing, capitalization or number format (`15.0` instead of `15`). With an API key, one AI request rewrites the explanation for your specific code, and the rules are used if that request fails. Nothing is sent until you click the button.
+
+To try it, use these inputs:
+
+| Language | Code (short version) | Standard input / expected | Expected explanation |
+|---|---|---|---|
+| Python | `a = input()` then `b = input()` on the next line | Input `5` | Input ran out, on line 2 |
+| Python | `n = int(input())` | Input `1 4 2 8` | `int()` got text that is not a whole number, line 1 |
+| Python | `print(nums[3])` with `nums = [1, 2, 3]` | None | Index past the end, line 2 |
+| Python | `print(15.0)` | Expected `15` | Numbers right, formatted differently |
+| Java | `int x = 5` with no semicolon | None | Missing semicolon, line 3 |
+| Java | Two `sc.nextInt()` calls, only one number of input | Input `5` | `Scanner` ran out of input |
+| Java | `System.out.println(s.length())` with `s` set to `null` | None | Null object, on that line |
+
+A correct program with matching expected output does not show the button.
 
 ## 2. Optional: enable actual AI agents
 
